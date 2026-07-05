@@ -562,6 +562,17 @@ def ha_call(ws, msg):
             return r
 
 
+def _stat_start_dt(start):
+    """Parse a statistics bucket ``start`` into a tz-aware datetime.
+
+    HA's ``recorder/statistics_during_period`` returns ``start`` as epoch
+    milliseconds (int/float) in current versions; older versions returned an
+    ISO-8601 string. Handle both."""
+    if isinstance(start, (int, float)):
+        return datetime.fromtimestamp(start / 1000, tz=timezone.utc)
+    return datetime.fromisoformat(start.replace("Z", "+00:00"))
+
+
 def last_sum_before(ws, stat_id, start_iso):
     """Cumulative sum of the bucket immediately BEFORE the import window.
 
@@ -580,9 +591,7 @@ def last_sum_before(ws, stat_id, start_iso):
         "period": "hour",
     })
     pts = (r.get("result") or {}).get(stat_id) or []
-    prior = [p for p in pts
-             if datetime.fromisoformat(p["start"].replace("Z", "+00:00"))
-             < start_dt]
+    prior = [p for p in pts if _stat_start_dt(p["start"]) < start_dt]
     return prior[-1].get("sum", 0.0) if prior else 0.0
 
 

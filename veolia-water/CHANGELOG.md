@@ -1,3 +1,11 @@
+## 0.2.7
+
+- Fix `AttributeError: 'int' object has no attribute 'replace'` in
+  `last_sum_before()`: HA's `recorder/statistics_during_period` now returns each
+  bucket's `start` as epoch milliseconds (int/float), not an ISO string. New
+  `_stat_start_dt()` helper parses both the numeric and legacy-string forms, so
+  the baseline lookup (and every hourly usage/cost import) works again.
+
 ## 0.2.4
 
 - Fix statistics double-counting: `last_sum_before()` was reading the import
