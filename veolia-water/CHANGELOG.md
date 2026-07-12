@@ -1,3 +1,15 @@
+## 0.2.8
+
+- Pin `patchright==1.60.1` (was unversioned). The add-on started failing every
+  run with "Cloudflare challenge did not clear within 45s" / login form never
+  appearing, even though the portal was reachable fine from a plain browser on
+  the same network. Root cause: `requirements.txt` left patchright unpinned,
+  and Docker layer caching means the image kept whatever patchright/Chromium
+  build was fetched at the *last actual rebuild* -- it had gone stale relative
+  to Cloudflare's current bot detection. A fresh `pip install patchright`
+  (1.60.1) cleared the same challenge in ~4s. Pinning forces a real reinstall
+  on the next build instead of silently reusing a cached, aging browser build.
+
 ## 0.2.7
 
 - Fix `AttributeError: 'int' object has no attribute 'replace'` in

@@ -1,2 +1,7 @@
-patchright
+# Pinned (not left open) because Docker layer caching means an unpinned
+# patchright silently keeps whatever build was fetched at the last actual
+# image rebuild -- it can go stale for months while Cloudflare's bot detection
+# keeps evolving. Bump this deliberately (verify a fresh install still clears
+# mywater.veolia.us's challenge) rather than relying on cache-busting.
+patchright==1.60.1
 websocket-client==1.8.0
