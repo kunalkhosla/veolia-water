@@ -1,3 +1,25 @@
+## 0.3.0
+
+- Veolia retired the plain CSV usage export entirely (`GET .../HOURLY/csv` ->
+  404 for every date, confirmed via the 0.2.9 diagnostics: `status=404` on
+  every candidate including the bill-end fallback). Replaced with the portal's
+  actual current endpoint, found by watching the real "Water Usage" page's
+  network traffic while logged in: `POST /cp-vna-suez-water-usage/data/
+  <account_number>/<start>/<end>/HOURLY/false?_wrapper_format=drupal_ajax`,
+  returning a Drupal-AJAX JSON command array instead of CSV text.
+- This isn't just a URL change -- the new endpoint only returns true HOURLY
+  buckets for a single-day range (start == end); a wider range silently
+  downgrades to DAILY (confirmed live: a ~30-day request came back `period:
+  "DAILY"`, 30 rows). So usage is now fetched one day at a time
+  (`fetch_usage_day`/`fetch_usage_range`) instead of one call per window.
+- Added `state.json` (`last_imported_day`) so steady-state runs only re-pull
+  the last ~2 days (1-day overlap for anything that lands late) instead of
+  re-fetching the whole `days_back` window every run now that each day is its
+  own request. First run / after a gap still backfills `days_back` days.
+- `account_number` (a required option since day one but never actually used
+  in a request until now) needs to be the short form, e.g. `9522121741` --
+  confirmed this matches what's already configured on the live add-on.
+
 ## 0.2.9
 
 - `fetch_usage_csv` now logs the actual HTTP status/redirect/final-URL/body

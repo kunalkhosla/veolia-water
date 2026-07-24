@@ -4,17 +4,16 @@ Veolia (ex-SUEZ) NJ water-usage scraper -> Home Assistant statistics.
 
 Runs as an HA add-on. Reuses a saved browser session so normal runs need no
 login; when the session expires it logs in (email+password), gets the EMAIL
-one-time code from Gmail over IMAP, and re-saves the session. Daily usage is
-pulled from the portal's own CSV export and imported into HA as the long-term
-statistic `veolia:water_consumption` (shows up in the Energy > Water section).
+one-time code from Gmail over IMAP, and re-saves the session. Hourly usage is
+pulled one day at a time from the portal's Water Usage AJAX endpoint (see
+fetch_usage_day) and imported into HA as the long-term statistic
+`veolia:water_consumption` (shows up in the Energy > Water section).
 
 Selectors for the login / OTP pages are best-effort with fallbacks; the first
 real login may need tuning — run with dry_run + log_level=debug and read the
 add-on log, which dumps page text when a step can't be located.
 """
-import csv
 import imaplib
-import io
 import json
 import logging
 import os
@@ -99,6 +98,19 @@ def require(opts, *keys):
     missing = [k for k in keys if not opts.get(k)]
     if missing:
         raise RuntimeError(f"missing required option(s): {', '.join(missing)}")
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_PATH) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    with open(STATE_PATH, "w") as f:
+        json.dump(state, f)
 
 
 # --------------------------------------------------------------------------- #
@@ -422,8 +434,7 @@ def _duedate(s):      # "Jun 17, 2026" -> "2026-06-17"
 
 def scrape_account(page):
     """Parse the (already-loaded) account-summary page for billing info +
-    statement history. The latest statement's service dates also give us a
-    guaranteed-valid window for the usage CSV endpoint."""
+    statement history (feeds the billing sensors and import_cost)."""
     body = page.inner_text("body")
     bal = BILL_RE_BAL.search(body)
     due = BILL_RE_DUE.search(body)
@@ -442,75 +453,86 @@ def scrape_account(page):
     return acct
 
 
-def fetch_usage_csv(page, window, granularity="HOURLY"):
-    """window = (service_start ISO, service_end ISO). The CSV endpoint serves
-    HTML for ranges outside available data, so we anchor to the real service
-    start and prefer through-today (open period), falling back to the bill end.
-    HOURLY is the finest resolution the portal exposes."""
-    today = datetime.now(TZ).date()
-    start = date.fromisoformat(window[0])
-    bill_end = date.fromisoformat(window[1])
-    # The portal serves HTML for any end date beyond the available data (which lags
-    # ~1-2 days). Step the end date back from today to grab the freshest CSV instead
-    # of jumping straight to the bill end (which loses every day past the statement).
-    ends = []
-    d = today
-    while d > bill_end and (today - d).days <= 7:
-        ends.append(d)
-        d -= timedelta(days=1)
-    ends.append(bill_end)
-    for end in ends:
-        if end < start:
-            continue
-        url = (f"/cp-vna-suez-water-usage/data/{start.isoformat()}/"
-               f"{end.isoformat()}/{granularity}/csv")
-        log.info("fetching usage CSV: %s", url)
-        result = page.evaluate(
-            "async (u) => { const r = await fetch(u); "
-            "return {status: r.status, redirected: r.redirected, url: r.url, text: await r.text()}; }",
-            url)
-        text = result.get("text")
-        if text and text.lstrip().lower().startswith("meter"):
-            return text
-        log.warning(
-            "range %s..%s non-CSV: status=%s redirected=%s final_url=%s bytes=%d body[:200]=%r",
-            start, end, result.get("status"), result.get("redirected"),
-            result.get("url"), len(text or ""), (text or "")[:200])
-    dump_page(page, "csv-unexpected")
-    raise RuntimeError("CSV fetch returned non-CSV for all candidate ranges")
+def fetch_usage_day(page, account_number, day):
+    """Fetch one day of HOURLY usage via the portal's Drupal-AJAX endpoint.
 
+    The old plain CSV export (`/cp-vna-suez-water-usage/data/<start>/<end>/
+    HOURLY/csv`, a simple GET) was retired by Veolia -- it now 404s for every
+    date, including dates that used to always work. The replacement, captured
+    by watching the real "Water Usage" page's network traffic, is a POST that
+    needs the account number in the path and a Drupal AJAX wrapper param:
 
-def parse_rows(text):
-    """Parse the usage CSV into [(naive local datetime, gallons)] per interval,
-    ascending. Columns: Meter,Start Date,End Date,Water Consumption Gallons,Data Flag.
-    For HOURLY the Start Date carries the hour; we keep full resolution."""
-    rows = list(csv.reader(io.StringIO(text)))
-    rows = [r for r in rows if any(c.strip() for c in r)]
-    if not rows:
+        POST /cp-vna-suez-water-usage/data/<account>/<start>/<end>/HOURLY/false
+             ?_wrapper_format=drupal_ajax
+
+    It also changed *shape*, not just URL: passing a multi-day range silently
+    downgrades the response to DAILY buckets (confirmed live: a ~30-day range
+    came back with `period: "DAILY"`, 30 rows). Real HOURLY buckets only come
+    back for a single-day range (start == end, confirmed: 24 rows, `period:
+    "HOURLY"`), which is what the live page's own DAY-view toggle requests.
+    So each day now needs its own call instead of one call for a whole window.
+
+    Response is a JSON array of Drupal AJAX "commands"; the data lives in the
+    one with `command: "settings"` under `settings.waterUsage.data`, an array
+    of {gallons, dataQuality, avgUsage, meterID} *positionally* aligned to
+    hour-of-day (index 0 = the 00:00-01:00 bucket) -- the parallel `labels`
+    array is just "HH:00" for display and, for the current in-progress hour on
+    a not-yet-finished day, an as-of time like "10:53" instead, so the index is
+    used for the hour rather than parsing the label text.
+
+    Returns [] (not an error) ONLY for a day the portal legitimately has no
+    data for -- before service start, or not posted yet -- confirmed live: an
+    ancient date comes back HTTP 200 with an empty `data` array. Anything else
+    unexpected (bad status, non-JSON body, no recognizable "settings" command,
+    a period other than HOURLY) raises instead of silently returning [], so a
+    real break surfaces as a failed run (retried up to 3x by main()) rather
+    than a permanently-swallowed gap -- state.json only advances past a day
+    once a run fully succeeds, so a raised day gets retried on the next run.
+    """
+    d = day.isoformat()
+    url = (f"/cp-vna-suez-water-usage/data/{account_number}/{d}/{d}/HOURLY/false"
+           f"?_wrapper_format=drupal_ajax")
+    result = page.evaluate(
+        "async (u) => { const r = await fetch(u, {method: 'POST', "
+        "headers: {'X-Requested-With': 'XMLHttpRequest'}}); "
+        "return {status: r.status, text: await r.text()}; }", url)
+    if result.get("status") != 200:
+        raise RuntimeError(f"usage fetch {d} -> HTTP {result.get('status')}")
+    try:
+        commands = json.loads(result["text"])
+    except (json.JSONDecodeError, TypeError) as e:
+        raise RuntimeError(
+            f"usage fetch {d} -> non-JSON response: {(result.get('text') or '')[:200]!r}") from e
+    water_usage = next(
+        (c["settings"]["waterUsage"] for c in commands
+         if isinstance(c, dict) and c.get("command") == "settings"
+         and isinstance(c.get("settings"), dict)
+         and isinstance(c["settings"].get("waterUsage"), dict)),
+        None)
+    if water_usage is None:
+        raise RuntimeError(f"usage fetch {d} -> no 'settings'/waterUsage command in response")
+    if not water_usage.get("data"):
+        log.info("usage fetch %s -> no data (before service start or not posted yet)", d)
         return []
-    header = [c.strip().lower() for c in rows[0]]
-    log.info("CSV header: %s (%d data rows)", header, len(rows) - 1)
+    if water_usage.get("period") != "HOURLY":
+        raise RuntimeError(
+            f"usage fetch {d} -> unexpected period {water_usage.get('period')!r} (wanted HOURLY)")
+    return [
+        (datetime(day.year, day.month, day.day, hour), float(entry["gallons"]))
+        for hour, entry in enumerate(water_usage["data"])
+        if entry.get("gallons") is not None
+    ]
 
-    def find(cands, default):
-        for i, h in enumerate(header):
-            if any(c in h for c in cands):
-                return i
-        return default
 
-    di = find(("start date", "date", "time", "read"), 1)
-    vi = find(("gallon", "consum", "usage", "volume"), 3)
-
-    out = []
-    for r in rows[1:]:
-        if max(di, vi) >= len(r):
-            continue
-        dt = _parse_dt(r[di].strip())
-        v = _parse_float(r[vi])
-        if dt is None or v is None:
-            continue
-        out.append((dt, v))
-    out.sort(key=lambda x: x[0])
-    return out
+def fetch_usage_range(page, account_number, start, end):
+    """[(naive local datetime, gallons)] ascending, hourly, for start..end inclusive."""
+    rows = []
+    d = start
+    while d <= end:
+        rows.extend(fetch_usage_day(page, account_number, d))
+        d += timedelta(days=1)
+    rows.sort(key=lambda x: x[0])
+    return rows
 
 
 def aggregate_daily(rows):
@@ -518,23 +540,6 @@ def aggregate_daily(rows):
     for dt, v in rows:
         agg[dt.date().isoformat()] = agg.get(dt.date().isoformat(), 0.0) + v
     return sorted(agg.items())
-
-
-def _parse_dt(s):
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d",
-                "%m/%d/%Y %H:%M", "%m/%d/%Y", "%m/%d/%y", "%b %d, %Y"):
-        try:
-            return datetime.strptime(s, fmt)
-        except ValueError:
-            continue
-    return None
-
-
-def _parse_float(s):
-    try:
-        return float(str(s).replace(",", "").strip())
-    except (ValueError, TypeError):
-        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -723,12 +728,25 @@ def run_once(opts):
             if not account["statements"]:
                 dump_page(page, "no-statements")
                 raise RuntimeError("no billing statements found on account summary")
-            latest = account["statements"][0]
-            window = (latest["service_start"], latest["service_end"])
 
-            rows = parse_rows(fetch_usage_csv(page, window, "HOURLY"))
+            # Usage is fetched a day at a time now (see fetch_usage_day) and no
+            # longer needs a statement-derived window. Steady state: re-pull just
+            # the last couple of days (1-day overlap with the previous run, to
+            # pick up anything that landed late). First run / after a gap:
+            # backfill `days_back` days.
+            today = datetime.now(TZ).date()
+            state = load_state()
+            last_imported = state.get("last_imported_day")
+            if last_imported:
+                fetch_start = max(date.fromisoformat(last_imported) - timedelta(days=1),
+                                   today - timedelta(days=opts["days_back"]))
+            else:
+                fetch_start = today - timedelta(days=opts["days_back"])
+
+            rows = fetch_usage_range(page, opts["account_number"], fetch_start, today)
             if not rows:
-                raise RuntimeError("no usage rows parsed from CSV")
+                dump_page(page, "usage-empty")
+                raise RuntimeError(f"no usage rows returned for {fetch_start}..{today}")
             daily = aggregate_daily(rows)
             log.info("parsed %d hourly rows (%s .. %s); %d days",
                      len(rows), rows[0][0], rows[-1][0], len(daily))
@@ -754,6 +772,7 @@ def run_once(opts):
                 ws.close()
             push_billing_sensors(account)
             push_usage_sensor(rows)
+            save_state({"last_imported_day": today.isoformat()})
         finally:
             ctx.close()
 
