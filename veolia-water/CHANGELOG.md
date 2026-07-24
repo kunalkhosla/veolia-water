@@ -1,3 +1,13 @@
+## 0.2.9
+
+- `fetch_usage_csv` now logs the actual HTTP status/redirect/final-URL/body
+  snippet for every rejected candidate range, not just the byte count. Every
+  candidate (including the bill-end fallback, previously assumed always safe)
+  started coming back non-CSV again -- "CSV fetch returned non-CSV for all
+  candidate ranges" -- and the old log line (byte length only) wasn't enough
+  to tell a session/auth redirect apart from an empty-data response. Next
+  failure will show exactly what the portal is actually returning.
+
 ## 0.2.8
 
 - Pin `patchright==1.60.1` (was unversioned). The add-on started failing every

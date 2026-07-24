@@ -465,11 +465,17 @@ def fetch_usage_csv(page, window, granularity="HOURLY"):
         url = (f"/cp-vna-suez-water-usage/data/{start.isoformat()}/"
                f"{end.isoformat()}/{granularity}/csv")
         log.info("fetching usage CSV: %s", url)
-        text = page.evaluate(
-            "async (u) => { const r = await fetch(u); return await r.text(); }", url)
+        result = page.evaluate(
+            "async (u) => { const r = await fetch(u); "
+            "return {status: r.status, redirected: r.redirected, url: r.url, text: await r.text()}; }",
+            url)
+        text = result.get("text")
         if text and text.lstrip().lower().startswith("meter"):
             return text
-        log.warning("range %s..%s non-CSV (%d bytes)", start, end, len(text or ""))
+        log.warning(
+            "range %s..%s non-CSV: status=%s redirected=%s final_url=%s bytes=%d body[:200]=%r",
+            start, end, result.get("status"), result.get("redirected"),
+            result.get("url"), len(text or ""), (text or "")[:200])
     dump_page(page, "csv-unexpected")
     raise RuntimeError("CSV fetch returned non-CSV for all candidate ranges")
 
