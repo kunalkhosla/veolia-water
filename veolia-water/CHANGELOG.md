@@ -1,3 +1,8 @@
+## 0.3.1
+
+- Fix every run failing with `hour must be in 0..23` since 1 November: the
+  DST fall-back day has 25 hourly readings. DST days are now mapped correctly.
+
 ## 0.3.0
 
 - Veolia retired the plain CSV usage export entirely (`GET .../HOURLY/csv` ->

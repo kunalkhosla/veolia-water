@@ -517,11 +517,34 @@ def fetch_usage_day(page, account_number, day):
     if water_usage.get("period") != "HOURLY":
         raise RuntimeError(
             f"usage fetch {d} -> unexpected period {water_usage.get('period')!r} (wanted HOURLY)")
-    return [
-        (datetime(day.year, day.month, day.day, hour), float(entry["gallons"]))
-        for hour, entry in enumerate(water_usage["data"])
-        if entry.get("gallons") is not None
-    ]
+    return hourly_rows(day, water_usage["data"])
+
+
+def hourly_rows(day, entries):
+    """Map the portal's positional hourly entries to naive local datetimes.
+
+    DST days: the fall-back day has 25 real hours and the portal returns 25
+    entries, so entry N is N real hours after local midnight (the repeated 1 AM
+    is marked with fold=1). Otherwise entry N is wall-clock hour N; on the
+    23-hour spring-forward day the nonexistent 2 AM folds into 3 AM. Anything
+    past the end of the day is dropped.
+    """
+    midnight = datetime(day.year, day.month, day.day, tzinfo=TZ).astimezone(timezone.utc)
+    nxt = day + timedelta(days=1)
+    day_hours = int((datetime(nxt.year, nxt.month, nxt.day, tzinfo=TZ).astimezone(timezone.utc)
+                     - midnight).total_seconds() // 3600)
+    totals = {}
+    for i, entry in enumerate(entries[:max(day_hours, 24)]):
+        if entry.get("gallons") is None:
+            continue
+        if len(entries) == day_hours:
+            instant = midnight + timedelta(hours=i)
+        elif i < 24:
+            instant = datetime(day.year, day.month, day.day, i, tzinfo=TZ).astimezone(timezone.utc)
+        else:
+            continue
+        totals[instant] = totals.get(instant, 0.0) + float(entry["gallons"])
+    return [(t.astimezone(TZ).replace(tzinfo=None), g) for t, g in sorted(totals.items())]
 
 
 def fetch_usage_range(page, account_number, start, end):
